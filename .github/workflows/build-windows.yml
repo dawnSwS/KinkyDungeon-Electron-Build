@@ -1,0 +1,236 @@
+name: Soft-Fork Build Windows App
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 2 * * *'
+
+env:
+  UPSTREAM_REPO: 'Ada18980/KinkiestDungeon'
+  UPSTREAM_BRANCH: '5.5'
+  # Set to 'true' if you want desktop users to be able to enable the MobileTextures toggle in Settings -> GFX
+  BUILD_MOBILE_ATLAS: 'false'
+
+jobs:
+  check-update:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - name: Get latest upstream commit hash
+        id: get_hash
+        run: |
+          HASH=$(git ls-remote https://github.com/${{ env.UPSTREAM_REPO }}.git refs/heads/${{ env.UPSTREAM_BRANCH }} | awk '{print $1}')
+          echo "commit_hash=$HASH" >> $GITHUB_ENV
+          echo "Latest upstream commit is $HASH"
+
+      - name: Check Cache for this commit
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .commit-cache
+          key: upstream-commit-${{ env.commit_hash }}
+
+      - name: Determine if build is needed
+        id: check
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            echo "should_build=true" >> $GITHUB_OUTPUT
+            mkdir -p .commit-cache && echo "${{ env.commit_hash }}" > .commit-cache/hash.txt
+          elif [ "${{ steps.cache.outputs.cache-hit }}" == "true" ]; then
+            echo "should_build=false" >> $GITHUB_OUTPUT
+          else
+            echo "should_build=true" >> $GITHUB_OUTPUT
+            mkdir -p .commit-cache && echo "${{ env.commit_hash }}" > .commit-cache/hash.txt
+          fi
+
+  build:
+    needs: check-update
+    if: ${{ needs.check-update.outputs.should_build == 'true' }}
+    runs-on: windows-latest
+
+    steps:
+      - name: Exclude Workspace & Caches from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "${{ github.workspace }}"
+          Add-MpPreference -ExclusionPath "$env:LOCALAPPDATA\npm-cache"
+          Add-MpPreference -ExclusionPath "$env:LOCALAPPDATA\electron"
+          Add-MpPreference -ExclusionPath "$env:LOCALAPPDATA\electron-builder"
+
+      - name: Checkout Soft-Fork Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: 'soft-fork'
+
+      - name: Checkout Upstream Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_BRANCH }}
+          path: 'upstream'
+          fetch-depth: 1
+
+      - name: Generate Auto Version
+        shell: bash
+        id: version
+        working-directory: ./upstream
+        run: |
+          COMMIT_HASH=$(git rev-parse --short HEAD)
+          APP_VERSION="5.5.0-beta-${COMMIT_HASH}"
+          echo "APP_VERSION=$APP_VERSION" >> $GITHUB_ENV
+          echo "Generated Version: $APP_VERSION"
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '20'
+
+      - name: Cache npm, Electron & electron-builder
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/AppData/Local/npm-cache
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: win-kd-build-v1-electron30-ts56
+          restore-keys: |
+            win-kd-build-v1-
+
+      - name: Inject Electron, Slim package.json & Optimize tools/pack.py
+        shell: bash
+        run: |
+          cp soft-fork/main.js upstream/main.js
+          sed -i "s/{{VERSION}}/${{ env.APP_VERSION }}/g" upstream/main.js
+
+          cd upstream
+          # Remove lockfile since we only install the 3 build-time packages (typescript, electron, electron-builder)
+          rm -f package-lock.json
+
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+
+            pkg.version = '${{ env.APP_VERSION }}';
+            pkg.main = 'main.js';
+            pkg.scripts.start = 'npm run build && electron .';
+            pkg.scripts.dist = 'npm run build && electron-builder';
+
+            // All runtime JS libs (pixi, pixi-filters, buttplug-bundle) are pre-bundled in the repo.
+            // With tsc --noCheck, only typescript + electron + electron-builder are needed.
+            pkg.dependencies = {};
+            pkg.devDependencies = {
+              'typescript': pkg.devDependencies?.['typescript'] || '^5.6.0',
+              'electron': '^30.0.0',
+              'electron-builder': '^24.13.3'
+            };
+
+            // Whitelist only runtime-required assets (excludes raw Models/, DisplacementMaps/,
+            // Game/**/*.png, Game/Audio/, Scripts/lib/ogvjs-1.9.0/, Mods/, *.aseprite, *.pdn, *.ts, *.map)
+            pkg.build = {
+              appId: 'com.kinkydungeon.game',
+              productName: 'Kinky Dungeon ${{ env.APP_VERSION }}',
+              directories: { output: 'dist_electron' },
+              win: { target: ['dir'] },
+              files: [
+                'main.js',
+                'index.html',
+                'style.css',
+                'out/**/*',
+                'TextureAtlas/**/*',
+                'Backgrounds/**/*',
+                'Fonts/**/*',
+                'Music/**/*',
+                'Screens/**/*',
+                'Scripts/lib/**/*',
+                'Game/pixi.min.js',
+                'Game/sfx.pack',
+                'Game/Null.ogg',
+                'Game/Locks/Red.png',
+                'Game/Changelog.txt',
+                'Game/Dialog_NPC_Avatar.csv',
+                '!Scripts/lib/ogvjs-1.9.0/**',
+                '!Scripts/lib/*.ts',
+                '!**/*.map',
+                '!**/README.md'
+              ]
+            };
+
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));
+          "
+
+          # Patch tools/pack.py & tools/gen_model_atlas_confs.py:
+          # parallelize the main wtxpck runs & optionally skip mobile atlases on Windows desktop
+          python - << 'PYEOF'
+          import os
+          p = "tools/pack.py"
+          s = open(p, encoding="utf-8").read()
+
+          if os.environ.get("BUILD_MOBILE_ATLAS", "false").lower() != "true":
+              s = s.replace('    "wtxpck.models_mobile.conf",\n', '')
+              s = s.replace('for folder in ["models", "mobile"]', 'for folder in ["models"]')
+
+          target = 'for pack in packs:\n    print(f"--- {wtxpck} {pack} {flags}")\n    subprocess.run([wtxpck, pack, flags], check=True)'
+          replacement = (
+              'with ThreadPoolExecutor(max_workers=len(packs)) as ex:\n'
+              '    futs = {ex.submit(subprocess.run, [wtxpck, pack, flags], check=True): pack for pack in packs}\n'
+              '    for fut in as_completed(futs):\n'
+              '        fut.result()'
+          )
+          assert target in s, "Expected main packs loop not found in tools/pack.py"
+          s = s.replace(target, replacement, 1)
+          open(p, "w", encoding="utf-8", newline="\n").write(s)
+
+          if os.environ.get("BUILD_MOBILE_ATLAS", "false").lower() != "true":
+              g = "tools/gen_model_atlas_confs.py"
+              gs = open(g, encoding="utf-8").read()
+              anchor = 'for pack in PACKS:'
+              assert anchor in gs, "Expected PACKS loop not found in tools/gen_model_atlas_confs.py"
+              gs = gs.replace(anchor, 'PACKS = [p for p in PACKS if p["dir"] != "mobile"]\nfor pack in PACKS:', 1)
+              open(g, "w", encoding="utf-8", newline="\n").write(gs)
+          PYEOF
+
+      - name: Install Build Dependencies (Slim)
+        working-directory: ./upstream
+        shell: bash
+        run: npm install --no-package-lock --prefer-offline --no-audit --no-fund
+
+      - name: Pack Assets & Compile TypeScript
+        working-directory: ./upstream
+        shell: bash
+        run: |
+          python tools/pack.py
+          npx tsc --noCheck --sourceMap false --inlineSources false
+
+      - name: Package Electron (x64 & ia32)
+        working-directory: ./upstream
+        shell: bash
+        run: npx electron-builder --win dir --x64 --ia32
+
+      - name: Compress with 7z (x64 & ia32 in parallel)
+        working-directory: ./upstream
+        shell: bash
+        run: |
+          mkdir -p dist_upload/win64 dist_upload/win32
+          7z a -sfx -t7z "dist_upload/win64/5.5-UV.exe" "./dist_electron/win-unpacked/*" -m0=lzma2 -mx=5 -md=32m -mmt=2 -v300m -p"kd" -mhe=on &
+          PID1=$!
+          7z a -sfx -t7z "dist_upload/win32/5.5-UV.exe" "./dist_electron/win-ia32-unpacked/*" -m0=lzma2 -mx=5 -md=32m -mmt=2 -v300m -p"kd" -mhe=on &
+          PID2=$!
+          wait $PID1
+          wait $PID2
+
+      - name: Upload to Cloudflare R2 (x64 & ia32 in parallel)
+        working-directory: ./upstream
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CF_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CF_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          aws s3 cp dist_upload/win64/ s3://${{ secrets.CF_BUCKET }}/win64/ \
+            --recursive --endpoint-url https://${{ secrets.CF_ACCOUNT_ID }}.r2.cloudflarestorage.com &
+          PID1=$!
+          aws s3 cp dist_upload/win32/ s3://${{ secrets.CF_BUCKET }}/win32/ \
+            --recursive --endpoint-url https://${{ secrets.CF_ACCOUNT_ID }}.r2.cloudflarestorage.com &
+          PID2=$!
+          wait $PID1
+          wait $PID2
