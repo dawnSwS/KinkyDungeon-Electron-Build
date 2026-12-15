@@ -116,6 +116,8 @@ jobs:
         run: |
           cp soft-fork/main.js upstream/main.js
           sed -i "s/{{VERSION}}/${{ env.APP_VERSION }}/g" upstream/main.js
+          # Deduplicate MachinedPerfection.ogg (12.7 MiB) -> reuse MachinedPerfection_Loopable.ogg
+          sed -i 's/"MachinedPerfection\.ogg"/"MachinedPerfection_Loopable.ogg"/g' upstream/Game/src/dialogue/KinkyDungeonDialogueList.ts
 
           cd upstream
           # Remove lockfile since we only install the 3 pinned build-time packages
@@ -146,6 +148,7 @@ jobs:
               productName: 'Kinky Dungeon ${{ env.APP_VERSION }}',
               directories: { output: 'dist_electron' },
               win: { target: ['dir'] },
+              electronLanguages: ['en-US', 'zh-CN'],
               files: [
                 'main.js',
                 'index.html',
@@ -166,6 +169,8 @@ jobs:
                 '!Scripts/lib/ogvjs-1.9.0/**',
                 '!Scripts/lib/*.ts',
                 '!**/*.map',
+                '!Fonts/Nanum/NanumGothicCoding-Bold.ttf',
+                '!Music/MachinedPerfection.ogg',
                 '!**/README.md'
               ]
             };
@@ -241,10 +246,12 @@ jobs:
         working-directory: ./upstream
         shell: bash
         run: |
+          rm -f dist_electron/win-unpacked/LICENSES.chromium.html dist_electron/win-unpacked/LICENSE.electron.txt
+          rm -f dist_electron/win-ia32-unpacked/LICENSES.chromium.html dist_electron/win-ia32-unpacked/LICENSE.electron.txt
           mkdir -p dist_upload/win64 dist_upload/win32
-          7z a -sfx -t7z "dist_upload/win64/5.5-UV.exe" "./dist_electron/win-unpacked/*" -m0=lzma2 -mx=3 -md=16m -mmt=2 -v300m &
+          7z a -sfx -t7z "dist_upload/win64/5.5-UV.exe" "./dist_electron/win-unpacked/*" -m0=lzma2 -mx=5 -md=32m -mmt=2 &
           PID1=$!
-          7z a -sfx -t7z "dist_upload/win32/5.5-UV.exe" "./dist_electron/win-ia32-unpacked/*" -m0=lzma2 -mx=3 -md=16m -mmt=2 -v300m &
+          7z a -sfx -t7z "dist_upload/win32/5.5-UV.exe" "./dist_electron/win-ia32-unpacked/*" -m0=lzma2 -mx=5 -md=32m -mmt=2 &
           PID2=$!
           wait $PID1
           wait $PID2
