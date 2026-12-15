@@ -242,9 +242,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist_upload/win64 dist_upload/win32
-          7z a -sfx -t7z "dist_upload/win64/5.5-UV.exe" "./dist_electron/win-unpacked/*" -m0=lzma2 -mx=3 -md=16m -mmt=2 -v300m -p"kd" -mhe=on &
+          7z a -sfx -t7z "dist_upload/win64/5.5-UV.exe" "./dist_electron/win-unpacked/*" -m0=lzma2 -mx=3 -md=16m -mmt=2 -v300m &
           PID1=$!
-          7z a -sfx -t7z "dist_upload/win32/5.5-UV.exe" "./dist_electron/win-ia32-unpacked/*" -m0=lzma2 -mx=3 -md=16m -mmt=2 -v300m -p"kd" -mhe=on &
+          7z a -sfx -t7z "dist_upload/win32/5.5-UV.exe" "./dist_electron/win-ia32-unpacked/*" -m0=lzma2 -mx=3 -md=16m -mmt=2 -v300m &
           PID2=$!
           wait $PID1
           wait $PID2
