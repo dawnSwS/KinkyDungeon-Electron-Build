@@ -5,6 +5,10 @@ on:
   schedule:
     - cron: '0 2 * * *'
 
+concurrency:
+  group: build-windows
+  cancel-in-progress: false
+
 env:
   UPSTREAM_REPO: 'Ada18980/KinkiestDungeon'
   UPSTREAM_BRANCH: '5.5'
@@ -16,32 +20,32 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
+      commit_hash: ${{ steps.get_hash.outputs.commit_hash }}
+      cache_hit: ${{ steps.cache.outputs.cache-hit }}
     steps:
       - name: Get latest upstream commit hash
         id: get_hash
         run: |
           HASH=$(git ls-remote https://github.com/${{ env.UPSTREAM_REPO }}.git refs/heads/${{ env.UPSTREAM_BRANCH }} | awk '{print $1}')
-          echo "commit_hash=$HASH" >> $GITHUB_ENV
+          echo "commit_hash=$HASH" >> "$GITHUB_OUTPUT"
           echo "Latest upstream commit is $HASH"
 
-      - name: Check Cache for this commit
+      - name: Check Cache for this commit (read-only)
         id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .commit-cache
-          key: upstream-commit-${{ env.commit_hash }}
+          key: upstream-commit-${{ steps.get_hash.outputs.commit_hash }}
 
       - name: Determine if build is needed
         id: check
         run: |
           if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            echo "should_build=true" >> $GITHUB_OUTPUT
-            mkdir -p .commit-cache && echo "${{ env.commit_hash }}" > .commit-cache/hash.txt
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
           elif [ "${{ steps.cache.outputs.cache-hit }}" == "true" ]; then
-            echo "should_build=false" >> $GITHUB_OUTPUT
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "should_build=true" >> $GITHUB_OUTPUT
-            mkdir -p .commit-cache && echo "${{ env.commit_hash }}" > .commit-cache/hash.txt
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
   build:
@@ -78,23 +82,34 @@ jobs:
         run: |
           COMMIT_HASH=$(git rev-parse --short HEAD)
           APP_VERSION="5.5.0-beta-${COMMIT_HASH}"
-          echo "APP_VERSION=$APP_VERSION" >> $GITHUB_ENV
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           echo "Generated Version: $APP_VERSION"
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '20'
 
-      - name: Cache npm, Electron & electron-builder
+      - name: Cache npm, Electron, electron-builder & node_modules
+        id: deps_cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/AppData/Local/npm-cache
             ~/AppData/Local/electron/Cache
             ~/AppData/Local/electron-builder/Cache
-          key: win-kd-build-v1-electron30-ts56
+            upstream/node_modules
+          key: win-kd-build-v2-electron30.5.1-eb24.13.3-ts5.6.3
           restore-keys: |
-            win-kd-build-v1-
+            win-kd-build-v2-
+
+      - name: Cache Packed Assets (TextureAtlas & sfx.pack)
+        id: atlas_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            upstream/TextureAtlas
+            upstream/Game/sfx.pack
+          key: win-kd-atlas-v1-mob${{ env.BUILD_MOBILE_ATLAS }}-${{ hashFiles('upstream/Models/**', 'upstream/Game/**/*.png', 'upstream/Game/Audio/**', 'upstream/DisplacementMaps/**', 'upstream/tools/wtxpck*.conf', 'upstream/tools/pack.py', 'upstream/tools/pack_audio.py', 'upstream/tools/gen_model_atlas_confs.py') }}
 
       - name: Inject Electron, Slim package.json & Optimize tools/pack.py
         shell: bash
@@ -103,7 +118,7 @@ jobs:
           sed -i "s/{{VERSION}}/${{ env.APP_VERSION }}/g" upstream/main.js
 
           cd upstream
-          # Remove lockfile since we only install the 3 build-time packages (typescript, electron, electron-builder)
+          # Remove lockfile since we only install the 3 pinned build-time packages
           rm -f package-lock.json
 
           node -e "
@@ -119,9 +134,9 @@ jobs:
             // With tsc --noCheck, only typescript + electron + electron-builder are needed.
             pkg.dependencies = {};
             pkg.devDependencies = {
-              'typescript': pkg.devDependencies?.['typescript'] || '^5.6.0',
-              'electron': '^30.0.0',
-              'electron-builder': '^24.13.3'
+              'typescript': '5.6.3',
+              'electron': '30.5.1',
+              'electron-builder': '24.13.3'
             };
 
             // Whitelist only runtime-required assets (excludes raw Models/, DisplacementMaps/,
@@ -160,7 +175,8 @@ jobs:
 
           # Patch tools/pack.py & tools/gen_model_atlas_confs.py:
           # parallelize the main wtxpck runs & optionally skip mobile atlases on Windows desktop
-          python - << 'PYEOF'
+          if [ "${{ steps.atlas_cache.outputs.cache-hit }}" != "true" ]; then
+            python - << 'PYEOF'
           import os
           p = "tools/pack.py"
           s = open(p, encoding="utf-8").read()
@@ -188,18 +204,33 @@ jobs:
               gs = gs.replace(anchor, 'PACKS = [p for p in PACKS if p["dir"] != "mobile"]\nfor pack in PACKS:', 1)
               open(g, "w", encoding="utf-8", newline="\n").write(gs)
           PYEOF
+          fi
 
       - name: Install Build Dependencies (Slim)
         working-directory: ./upstream
         shell: bash
-        run: npm install --no-package-lock --prefer-offline --no-audit --no-fund
+        run: |
+          if [ "${{ steps.deps_cache.outputs.cache-hit }}" == "true" ] && [ -d node_modules/electron ] && [ -d node_modules/electron-builder ] && [ -d node_modules/typescript ]; then
+            echo "Restored node_modules from cache, skipping npm install."
+          else
+            npm install --no-package-lock --prefer-offline --no-audit --no-fund
+          fi
 
-      - name: Pack Assets & Compile TypeScript
+      - name: Pack Assets & Compile TypeScript (Parallel / Cached)
         working-directory: ./upstream
         shell: bash
         run: |
-          python tools/pack.py
-          npx tsc --noCheck --sourceMap false --inlineSources false
+          if [ "${{ steps.atlas_cache.outputs.cache-hit }}" == "true" ]; then
+            echo "TextureAtlas & sfx.pack restored from cache, skipping pack.py!"
+            npx tsc --noCheck --sourceMap false --inlineSources false
+          else
+            python tools/pack.py &
+            PID1=$!
+            npx tsc --noCheck --sourceMap false --inlineSources false &
+            PID2=$!
+            wait $PID1
+            wait $PID2
+          fi
 
       - name: Package Electron (x64 & ia32)
         working-directory: ./upstream
@@ -211,9 +242,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist_upload/win64 dist_upload/win32
-          7z a -sfx -t7z "dist_upload/win64/5.5-UV.exe" "./dist_electron/win-unpacked/*" -m0=lzma2 -mx=5 -md=32m -mmt=2 -v300m -p"kd" -mhe=on &
+          7z a -sfx -t7z "dist_upload/win64/5.5-UV.exe" "./dist_electron/win-unpacked/*" -m0=lzma2 -mx=3 -md=16m -mmt=2 -v300m -p"kd" -mhe=on &
           PID1=$!
-          7z a -sfx -t7z "dist_upload/win32/5.5-UV.exe" "./dist_electron/win-ia32-unpacked/*" -m0=lzma2 -mx=5 -md=32m -mmt=2 -v300m -p"kd" -mhe=on &
+          7z a -sfx -t7z "dist_upload/win32/5.5-UV.exe" "./dist_electron/win-ia32-unpacked/*" -m0=lzma2 -mx=3 -md=16m -mmt=2 -v300m -p"kd" -mhe=on &
           PID2=$!
           wait $PID1
           wait $PID2
@@ -226,11 +257,25 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CF_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
         run: |
-          aws s3 cp dist_upload/win64/ s3://${{ secrets.CF_BUCKET }}/win64/ \
-            --recursive --endpoint-url https://${{ secrets.CF_ACCOUNT_ID }}.r2.cloudflarestorage.com &
+          aws s3 sync dist_upload/win64/ s3://${{ secrets.CF_BUCKET }}/win64/ \
+            --delete --endpoint-url https://${{ secrets.CF_ACCOUNT_ID }}.r2.cloudflarestorage.com &
           PID1=$!
-          aws s3 cp dist_upload/win32/ s3://${{ secrets.CF_BUCKET }}/win32/ \
-            --recursive --endpoint-url https://${{ secrets.CF_ACCOUNT_ID }}.r2.cloudflarestorage.com &
+          aws s3 sync dist_upload/win32/ s3://${{ secrets.CF_BUCKET }}/win32/ \
+            --delete --endpoint-url https://${{ secrets.CF_ACCOUNT_ID }}.r2.cloudflarestorage.com &
           PID2=$!
           wait $PID1
           wait $PID2
+
+      - name: Prepare Commit Cache Marker
+        if: ${{ needs.check-update.outputs.cache_hit != 'true' }}
+        shell: bash
+        run: |
+          mkdir -p .commit-cache
+          echo "${{ needs.check-update.outputs.commit_hash }}" > .commit-cache/hash.txt
+
+      - name: Save Commit Cache (Only After Successful Upload)
+        if: ${{ needs.check-update.outputs.cache_hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .commit-cache
+          key: upstream-commit-${{ needs.check-update.outputs.commit_hash }}
